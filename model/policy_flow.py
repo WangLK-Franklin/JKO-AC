@@ -21,12 +21,19 @@ from typing import Callable, Optional, Union, Tuple, Sequence
 from torch.autograd import grad  # Import the gradient function
 import torch.distributions as dist
 import time
+from torch.nn.utils import clip_grad_norm_
 
 def weights_init_(m):
     if isinstance(m, nn.Linear):
         torch.nn.init.xavier_uniform_(m.weight, gain=1)
         torch.nn.init.constant_(m.bias, 0)
+def safe_arctanh(x, epsilon=1e-6):
+    # 将x裁剪到(-1+eps, 1-eps)范围内
+    x = torch.clamp(x, -1.0 + epsilon, 1.0 - epsilon)
+    # 计算arctanh
+    return torch.atanh(x)
 
+   
 # define a policy flow v(s, t; \theta)
 class Policy_flow(nn.Module):
     def __init__(self, num_inputs, num_actions, hidden_dim, steps,action_space=None):
@@ -112,3 +119,51 @@ class Policy_flow(nn.Module):
         action = torch.tanh(action)
         action = action * self.action_scale + self.action_bias
         return action,0, action
+
+    def stable_langevin_sampling(
+        self,
+        q_function: nn.Module,
+        state: torch.Tensor,
+        initial_action: torch.Tensor,
+        lr: float,
+        noise_scale: float,
+        grad_clip_norm: float = 1.0,
+        num_steps=10,
+    ) -> torch.Tensor:
+        """
+        Args:
+            q_function (nn.Module): Q函数模型，输入为 (state, action)，输出为 Q-value。
+            state (torch.Tensor): 当前的状态，维度为 [batch_size, state_dim]。
+            initial_action (torch.Tensor): 采样的初始动作，维度为 [batch_size, action_dim]。
+            num_steps (int): 郎之万采样的迭代步数。
+            lr (float): 在无界空间中采样的步长（学习率）。
+            noise_scale (float): 注入的高斯噪声的标准差。
+            grad_clip_norm (float): 梯度裁剪的范数上限。
+
+        Returns:
+            torch.Tensor: 经过 num_steps 步采样后得到的、位于[-1, 1]范围内的动作。
+        """
+
+        z = safe_arctanh(initial_action).clone().detach().requires_grad_(True)
+
+        for _ in range(num_steps):
+            action = torch.tanh(z)
+
+
+            q_value = q_function(state, action)
+            q_value.sum().backward()
+
+
+            if z.grad is not None:
+                clip_grad_norm_(z.grad, grad_clip_norm)
+
+                with torch.no_grad():
+                    gradient_ascent = lr * z.grad
+                    noise = torch.randn_like(z) * noise_scale
+                    z.data += gradient_ascent + noise
+                z.grad.zero_()
+
+
+        final_action = torch.tanh(z)
+        
+        return final_action.detach()

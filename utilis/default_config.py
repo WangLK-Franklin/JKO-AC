@@ -18,7 +18,7 @@ default_config = Config({
 
     "algo": "FlowAC",
     "policy": "Flow", 
-    "steps": 1,
+    "steps": 3,
     "gamma": 0.99, 
     "tau": 0.95,
     "lr": 0.0003, #0.0003

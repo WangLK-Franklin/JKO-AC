@@ -22,7 +22,7 @@ os.environ["OMP_NUM_THREADS"] = "1"
 # os.environ["MUJOCO_EGL_DEVICE_ID"] = "0"
 # os.environ["MKL_SERVICE_FORCE_INTEL"] = "0"
 import wandb 
-wandb.login()
+wandb.init(mode="offline", project="flowrl")
 import torch
 import gymnasium as gym
 import numpy as np
@@ -192,7 +192,7 @@ def train_loop(config, msg = "default"):
 
 if __name__ == "__main__":
     arg = ARGConfig()
-    arg.add_arg("domain","dog","dm domain")
+    arg.add_arg("domain","humanoid","dm domain")
     arg.add_arg("task", "run", "Environment name")
     arg.add_arg("device", 0, "Computing device")
     arg.add_arg("algo", "flowac", "choose algo")
