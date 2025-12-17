@@ -16,6 +16,7 @@
 import os
 os.environ["TORCHDYNAMO_INLINE_INBUILT_NN_MODULES"] = "1"
 os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["CUDA_VISIBLE_DEVICES"] = "0"
 # os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
 # os.environ["JAX_DEFAULT_MATMUL_PRECISION"] = "highest"
 # os.environ["MUJOCO_GL"] = "egl"
@@ -29,6 +30,7 @@ import numpy as np
 from utilis.config import ARGConfig
 from utilis.default_config import default_config
 from model.algo import flowAC
+from model.emac import EMAC
 from utilis.Replaybuffer import ReplayMemory
 from utilis.video import recorder
 import datetime
@@ -87,6 +89,8 @@ def train_loop(config, msg = "default"):
     # env = gym.make(config.task)
     # for dm control
     env = DMControlEnv(domain_name=config.domain, task_name=config.task)
+    # spec = env.action_spec()
+    # print("Action Range: ", spec.minimum, spec.maximum)
     env.seed(config.seed)
     torch.manual_seed(config.seed)
     torch.cuda.manual_seed(config.seed)
@@ -94,8 +98,12 @@ def train_loop(config, msg = "default"):
     np.random.seed(config.seed)
     # set seed
     # Agent
-    agent = flowAC(env.observation_space.shape[0], env.action_space, config)
-
+    if config.algo == 'flowac':
+        agent = flowAC(env.observation_space.shape[0], env.action_space, config)
+        print("Training FlowAC !")
+    else:
+        agent = EMAC(env.observation_space.shape[0], env.action_space, config)
+        print("Training EMAC !")
     result_path = './results/{}/{}/{}/{}_{}_{}'.format(config.task, config.algo, msg, 
                                                       datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S"), 
                                                       config.policy, config.seed)
@@ -145,6 +153,7 @@ def train_loop(config, msg = "default"):
                 # Number of updates per step in environment
                 for i in range(config.updates_per_step):
                     # Update parameters of all the networks
+                    # torch.compiler.cudagraph_mark_step_begin()
                     agent.update_parameters(memory, config.batch_size, updates)
                     updates += 1
 
@@ -192,14 +201,15 @@ def train_loop(config, msg = "default"):
 
 if __name__ == "__main__":
     arg = ARGConfig()
-    arg.add_arg("domain","humanoid","dm domain")
+    arg.add_arg("domain","dog","dm domain")
     arg.add_arg("task", "run", "Environment name")
     arg.add_arg("device", 0, "Computing device")
-    arg.add_arg("algo", "flowac", "choose algo")
+    arg.add_arg("algo", "em", "choose algo")
     arg.add_arg("tag", "default", "Experiment tag")
     arg.add_arg("seed", 0, "experiment seed")
     arg.add_arg("epsilon", 0.0, "random noise for exploration")
     arg.add_arg("lamda", 0.1, "lagrange_multiplier")
+    arg.add_arg("lang_steps", 1, "number of steps for langiven sampling")
     arg.parser()
 
     config = default_config

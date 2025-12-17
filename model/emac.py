@@ -17,17 +17,19 @@
 
 import os
 import torch
+import torch.nn as nn
+from torch.nn.utils import clip_grad_norm_
 import torch.nn.functional as F
 from torch.optim import Adam
 from torch.amp import autocast, GradScaler
 import copy
 from .utils import soft_update, hard_update
-from .model import QNetwork, ValueNetwork, Policy_flow, EM_Policy
+from .model import QNetwork, ValueNetwork, Policy_flow, EM_Policy,ScoreNetwork
 import time
 from torch.optim import Adam
 import torch.optim as optim
 import numpy as np
-
+from copy import deepcopy
 
 CFM_MIN = 1e-3
 CFM_MAX = 1
@@ -44,7 +46,8 @@ class EMAC(object):
         self.noise_level = args.epsilon
         self.action_space = action_space
         self.sample_count = 0
-
+        self.lang_steps = args.lang_steps
+        
         self.policy_type = args.policy
         self.target_update_interval = args.target_update_interval
         self.device = torch.device(f"cuda:{args.device}" if args.cuda else "cpu")
@@ -60,12 +63,11 @@ class EMAC(object):
         self.cnt = 0
         self.trigger = 0
 
-        if self.policy_type == "EM":
-            self.policy = EM_Policy(num_inputs, action_space.shape[0], args.hidden_size, args.steps, action_space).to(self.device)
-            self.policy_optim = optim.Adam(self.policy.parameters(), lr=args.lr)
-        else:
-            self.policy = Policy_flow(num_inputs, action_space.shape[0], args.hidden_size, args.steps, action_space).to(self.device)
-            self.policy_optim = optim.Adam(self.policy.parameters(), lr=args.lr)
+        self.score = ScoreNetwork(num_inputs, action_space.shape[0], args.hidden_size).to(self.device)
+        self.score_optim = optim.Adam(self.score.parameters(), lr=args.lr)
+        
+        self.policy = EM_Policy(num_inputs, action_space.shape[0], args.hidden_size, args.steps, args.lang_steps, action_space).to(self.device)
+        self.policy_optim = optim.Adam(self.policy.parameters(), lr=args.lr)
 
         # ----------------------  ----------------------
         self.critic_buffer = QNetwork(num_inputs, action_space.shape[0], args.hidden_size).to(self.device)
@@ -97,12 +99,16 @@ class EMAC(object):
 
         if not evaluate:
             action, _, _ = self.policy.sample_env(state)
+            # action = stable_langevin_sampling(self.critic, state, action, lr=0.01, noise_scale=0.1, grad_clip_norm=1.0, lang_steps=self.lang_steps)
+            action = self.langevin_sampling(state, action, lr=0.01, noise_scale=0.1, grad_clip_norm=1.0)
             noise = torch.rand_like(action) * 0.01 * self.noise_level
             noise = torch.clamp(noise, -0.25, 0.25)
             action = action + noise
         else:
             with torch.no_grad():
                 _, _, action = self.policy.sample_env(state)
+                # action = stable_langevin_sampling(self.critic, state, action, lr=0.01, noise_scale=0.1, grad_clip_norm=1.0, lang_steps=self.lang_steps)
+                action = self.langevin_sampling(state, action, lr=0.01, noise_scale=0.1, grad_clip_norm=1.0)
         
         return action.detach().cpu().numpy()[0].clip(self.action_space.low, self.action_space.high)
 
@@ -111,6 +117,9 @@ class EMAC(object):
         with autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.amp_enabled):
             with torch.no_grad():
                 next_state_action, _, _ = self.policy.sample(next_state_batch)
+                # with torch.no_grad():
+                next_state_action = self.langevin_sampling(next_state_batch, next_state_action, lr=0.01, noise_scale=0.1, grad_clip_norm=1.0)
+                next_state_action = stable_langevin_sampling(self.critic, next_state_batch, next_state_action, lr=0.01, noise_scale=0.1, grad_clip_norm=1.0, lang_steps=self.lang_steps)
                 qf1_next_target, qf2_next_target = self.critic_target(next_state_batch, next_state_action)
                 min_qf_next_target = torch.min(qf1_next_target, qf2_next_target)
                 next_q_value = reward_batch + mask_batch * self.gamma * (min_qf_next_target)
@@ -187,12 +196,48 @@ class EMAC(object):
             cfmloss = F.mse_loss(self.policy(state_batch, action_t, t), velocity_field, reduction='mean')
             cfmloss = weights * cfmloss
             policy_loss = (-min_qf_pi + cfmloss).mean()
+            # policy_loss = cfmloss.mean()
         self.policy_optim.zero_grad()
         self.scaler.scale(policy_loss).backward()
         self.scaler.step(self.policy_optim)
         self.scaler.update()
     
+    @torch.compile(mode=mode)
+    def update_score(self, state_batch):
+        # torch.compiler.cudagraph_mark_step_begin()
+        with autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.amp_enabled):
+            pi, _, _ = self.policy.sample(state_batch)
+            state_copy = state_batch.clone()
+            action = torch.randn_like(pi)
+            action = torch.clamp(action, -1, 1)
+            state_confound = torch.cat([state_copy, state_copy], dim=0)
+            action_confound = torch.cat([pi, action], dim=0)
+            # explore_ = 0.02 * torch.randn_like(action_batch,device=self.device)
+            # explore_ = torch.clamp(explore_, -0.1, 0.1)
 
+            # explore_action = action_batch + explore_
+            # with torch.no_grad():
+            #     q_buffer1,q_buffer2 = self.critic_buffer(state_batch, explore_action)
+            #     q_buffer_ = torch.min(q_buffer1, q_buffer2)
+
+            # qf1_pi, qf2_pi = self.critic(state_confound, action_confound)
+            # min_qf_pi = torch.min(qf1_pi, qf2_pi)
+            # pi.requires_grad_(True)
+            # explore_ = 0.02 * torch.randn_like(action_batch,device=self.device)
+            # explore_ = torch.clamp(explore_, -0.1, 0.1)
+
+            # explore_action = action_batch + explore_
+            # with torch.no_grad():
+            #     q_buffer1,q_buffer2 = self.critic_buffer(state_batch, explore_action)
+            #     q_buffer_ = torch.min(q_buffer1, q_buffer2)
+            # pi_for_grad = torch.atanh(pi)  # inverse of tanh to get pre-activation values
+            _, _, grad = self.critic.cal_grad(state_confound, action_confound)
+            score = self.score(state_confound, action_confound)
+            score_loss =  F.mse_loss(score,grad.detach()).mean()
+        self.score_optim.zero_grad()
+        self.scaler.scale(score_loss).backward()
+        self.scaler.step(self.score_optim)
+        self.scaler.update()
 
     def update_parameters(self, memory, batch_size, updates):
 
@@ -209,7 +254,7 @@ class EMAC(object):
         q_buffer = self.update_critic(
             state_batch, action_batch, reward_batch, next_state_batch, mask_batch
         )
-        
+
         if updates % self.target_update_interval == 0:
             self.update_policy(state_batch, action_batch, action_0, q_buffer)
             with torch.no_grad():
@@ -218,6 +263,7 @@ class EMAC(object):
         else:
             policy_loss, cfmloss, qf_pi = torch.tensor(0.0, device=self.device), torch.tensor(0.0, device=self.device),torch.tensor(0.0, device=self.device)
         
+        # self.update_score(state_batch)
 
     # Save model parameters
     def save_checkpoint(self, path, i_episode):
@@ -268,3 +314,86 @@ class EMAC(object):
                 self.critic_buffer.train()
                 self.critic_target_buffer.train()
                 self.V_critic_buffer.train()
+                
+    def langevin_sampling(self, state, initial_action, lr, noise_scale, grad_clip_norm=1.0):
+        # z = torch.atanh(initial_action)  # 这个 with torch.enable_grad(): 是好的，保持原样
+        with torch.enable_grad():
+            for _ in range(self.lang_steps):
+                score = self.score(state, initial_action)
+                score = torch.clamp(score, -2, 2)
+                if score is not None:
+                    # clip_grad_norm_(score, grad_clip_norm)
+                    gradient_ascent = lr * score
+                    noise = torch.randn_like(initial_action) * noise_scale
+
+                    # 【核心修改 2】用函数式更新替换就地修改
+                    # old: z.data += gradient_ascent + noise
+                    # new: 创建一个新的 z 张量
+                    # .detach() 是为了切断新 z 和旧 z 之间的梯度流，
+                    # .requires_grad_(True) 确保我们可以在下一次循环中继续对新的 z 求导。
+                    # 这完美地模拟了原版代码的意图，但对编译器更友好。
+                    # if torch.any(initial_action + gradient_ascent + noise >=1 ) or torch.any( initial_action + gradient_ascent + noise <=-1):
+                    #     initial_action = initial_action.detach().requires_grad_(True)
+                    # else:
+                    initial_action = (initial_action + gradient_ascent + noise).detach().requires_grad_(True)
+
+        final_action = torch.tanh(initial_action)
+    
+        # 【保持不变】返回值的 .clone().detach() 是一个好习惯，
+        # 它可以确保返回给调用者的张量是安全的，不会引发下游的 CUDA Graphs 错误。
+        return final_action.clone().detach()
+
+def stable_langevin_sampling(
+    q_function: nn.Module,
+    state: torch.Tensor,
+    initial_action: torch.Tensor,
+    lr: float,
+    noise_scale: float,
+    grad_clip_norm: float = 1.0,
+    lang_steps: int = 5,
+) -> torch.Tensor:
+    """
+    Langevin sampling optimized for torch.compile by avoiding in-place updates.
+    """
+    # 【修改 1】简化 z 的初始化。因为我们在循环中会创建新的 z，
+    # 所以初始的 .clone() 不是必须的。我们只需要一个与计算图分离的起点。
+    z = safe_arctanh(initial_action).detach().requires_grad_(True)
+
+    # 这个 with torch.enable_grad(): 是好的，保持原样
+    with torch.enable_grad():
+        for _ in range(lang_steps):
+            action = torch.tanh(z)
+            q1_value, q2_value = q_function(state, action)
+            q_value = (q1_value + q2_value) / 2
+
+            z_grad = torch.autograd.grad(
+                outputs=q_value,
+                inputs=z,
+                grad_outputs=torch.ones_like(q_value)
+            )[0]
+
+            if z_grad is not None:
+                clip_grad_norm_(z_grad, grad_clip_norm)
+                gradient_ascent = lr * z_grad
+                noise = torch.randn_like(z) * noise_scale
+
+                # 【核心修改 2】用函数式更新替换就地修改
+                # old: z.data += gradient_ascent + noise
+                # new: 创建一个新的 z 张量
+                # .detach() 是为了切断新 z 和旧 z 之间的梯度流，
+                # .requires_grad_(True) 确保我们可以在下一次循环中继续对新的 z 求导。
+                # 这完美地模拟了原版代码的意图，但对编译器更友好。
+                z = (z + gradient_ascent + noise).detach().requires_grad_(True)
+
+    final_action = torch.tanh(z)
+
+    # 【保持不变】返回值的 .clone().detach() 是一个好习惯，
+    # 它可以确保返回给调用者的张量是安全的，不会引发下游的 CUDA Graphs 错误。
+    return final_action.clone().detach()
+
+
+def safe_arctanh(x, epsilon=1e-6):
+    # 将x裁剪到(-1+eps, 1-eps)范围内
+    x = torch.clamp(x, -1.0 + epsilon, 1.0 - epsilon)
+    # 计算arctanh
+    return torch.atanh(x)

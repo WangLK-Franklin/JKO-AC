@@ -60,11 +60,8 @@ class flowAC(object):
         self.cnt = 0
         self.trigger = 0
 
-        if self.policy_type == "Flow":
-            self.policy = Policy_flow(num_inputs, action_space.shape[0], args.hidden_size, args.steps, action_space).to(self.device)
-            self.policy_optim = optim.Adam(self.policy.parameters(), lr=args.lr)
-        else:
-            pass
+        self.policy = Policy_flow(num_inputs, action_space.shape[0], args.hidden_size, args.steps, action_space).to(self.device)
+        self.policy_optim = optim.Adam(self.policy.parameters(), lr=args.lr)
 
         # ----------------------  ----------------------
         self.critic_buffer = QNetwork(num_inputs, action_space.shape[0], args.hidden_size).to(self.device)

@@ -16,9 +16,9 @@ default_config = Config({
     "eval_times": 5,
     "replay_size": 1000000,
 
-    "algo": "FlowAC",
+    "algo": "EMAC",
     "policy": "Flow", 
-    "steps": 3,
+    "steps": 1,
     "gamma": 0.99, 
     "tau": 0.95,
     "lr": 0.0003, #0.0003
@@ -26,6 +26,7 @@ default_config = Config({
     "updates_per_step": 1,
     "target_update_interval": 2, # for delayed policy update and target network update
     "hidden_size": 512,
+    "lang_steps": 10,  # number of steps for langiven sampling
 
     "quantile": 0.9,  # default ,but needed to be tuned for unseen tasks ,in unseen tasks for humanoid_bench ,we recommened to set quantile= 0.8
     "epochs":50 ,
